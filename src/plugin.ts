@@ -26,6 +26,34 @@ import { Context } from "./types/index";
 import { isIssueCommentEvent, isIssueEvent, isPullRequestEvent, isPullRequestReviewCommentEvent, isPullRequestReviewEvent } from "./types/typeguards";
 import { getEmbeddingQueueSettings } from "./utils/embedding-queue";
 
+const INITIAL_ISSUE_LABEL_WINDOW_MS = 10_000;
+
+function isInitialIssueLabelEvent(context: Context<"issues.labeled">): boolean {
+  const { created_at: createdAt, updated_at: updatedAt } = context.payload.issue;
+  if (!createdAt || !updatedAt) {
+    return false;
+  }
+  const createdAtMs = Date.parse(createdAt);
+  const updatedAtMs = Date.parse(updatedAt);
+  if (Number.isNaN(createdAtMs) || Number.isNaN(updatedAtMs)) {
+    return false;
+  }
+  const elapsedMs = updatedAtMs - createdAtMs;
+  return elapsedMs >= 0 && elapsedMs < INITIAL_ISSUE_LABEL_WINDOW_MS;
+}
+
+async function handleIssueLabeled(context: Context<"issues.labeled">, shouldDeferEmbeddings: boolean): Promise<void> {
+  if (shouldDeferEmbeddings) {
+    context.logger.debug("Embedding queue enabled; skipping issue matching on label.");
+    return;
+  }
+  if (isInitialIssueLabelEvent(context)) {
+    context.logger.debug("Skipping issue matching for initial label event during issue creation.");
+    return;
+  }
+  await issueMatchingWithComment(context);
+}
+
 export async function initAdapters(context: Context) {
   const { env } = context;
 
@@ -125,11 +153,7 @@ export async function runPlugin(context: Context) {
           break;
       }
     } else if (eventName == "issues.labeled") {
-      if (shouldDeferEmbeddings) {
-        logger.debug("Embedding queue enabled; skipping issue matching on label.");
-        return;
-      }
-      return await issueMatchingWithComment(context as Context<"issues.labeled">);
+      return await handleIssueLabeled(context as Context<"issues.labeled">, shouldDeferEmbeddings);
     } else {
       logger.warn(`Unsupported event: ${eventName}`);
       return;

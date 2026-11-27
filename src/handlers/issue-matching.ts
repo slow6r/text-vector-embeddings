@@ -31,15 +31,96 @@ type IssueCommentSummary = {
   body?: string | null;
 };
 
+const RECOMMENDATION_COMMENT_MARKER = ">[!NOTE]\n>The following contributors may be suitable for this task:";
+const inFlightIssueMatching = new Map<string, Promise<void>>();
+
 function hasIssueNode(response: IssueNodeResponse): response is IssueGraphqlResponse {
   return response.node !== null;
 }
 
-export async function issueMatchingWithComment(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">) {
-  const { logger, octokit, payload } = context;
-  const issue = payload.issue;
-  const commentStart = ">The following contributors may be suitable for this task:";
+function isRecommendationComment(comment: IssueCommentSummary): boolean {
+  return Boolean(comment.body && comment.body.includes(RECOMMENDATION_COMMENT_MARKER));
+}
 
+function normalizeIssueLink(url: string): string {
+  return url.replace(/https?:\/\/(?:www\.)?github\.com/, "https://www.github.com").replace(/\/+$/, "");
+}
+
+function deduplicateSimilarIssues(similarIssues: IssueSimilaritySearchResult[]): IssueSimilaritySearchResult[] {
+  const sorted = [...similarIssues].sort((a, b) => b.similarity - a.similarity);
+  const seenIssueIds = new Set<string>();
+  return sorted.filter((item) => {
+    if (seenIssueIds.has(item.issue_id)) {
+      return false;
+    }
+    seenIssueIds.add(item.issue_id);
+    return true;
+  });
+}
+
+async function listRecommendationComments(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">): Promise<IssueCommentSummary[]> {
+  const { octokit, payload } = context;
+  const listIssues = (await octokit.paginate(octokit.rest.issues.listComments, {
+    owner: payload.repository.owner.login,
+    repo: payload.repository.name,
+    issue_number: payload.issue.number,
+  })) as IssueCommentSummary[];
+  return listIssues.filter(isRecommendationComment).sort((a, b) => a.id - b.id);
+}
+
+async function deleteCommentIfPresent(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">, commentId: number): Promise<void> {
+  const { octokit, payload } = context;
+  try {
+    await octokit.rest.issues.deleteComment({
+      owner: payload.repository.owner.login,
+      repo: payload.repository.name,
+      comment_id: commentId,
+    });
+  } catch (error) {
+    const status = (error as { status?: number } | null)?.status;
+    if (status !== 404) {
+      throw error;
+    }
+  }
+}
+
+async function updateCommentIfPresent(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">, commentId: number, body: string): Promise<void> {
+  const { octokit, payload } = context;
+  try {
+    await octokit.rest.issues.updateComment({
+      owner: payload.repository.owner.login,
+      repo: payload.repository.name,
+      comment_id: commentId,
+      body,
+    });
+  } catch (error) {
+    const status = (error as { status?: number } | null)?.status;
+    if (status !== 404) {
+      throw error;
+    }
+  }
+}
+
+async function reconcileCreatedComment(
+  context: Context<"issues.opened" | "issues.edited" | "issues.labeled">,
+  createdCommentId: number,
+  commentBody: string
+): Promise<void> {
+  const currentComments = await listRecommendationComments(context);
+  if (currentComments.length <= 1) {
+    return;
+  }
+  const [canonicalComment, ...duplicateComments] = currentComments;
+  for (const duplicateComment of duplicateComments) {
+    await deleteCommentIfPresent(context, duplicateComment.id);
+  }
+  if (canonicalComment.id !== createdCommentId && canonicalComment.body !== commentBody) {
+    await updateCommentIfPresent(context, canonicalComment.id, commentBody);
+  }
+}
+
+async function runIssueMatchingWithComment(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">): Promise<void> {
+  const { logger, payload } = context;
   const result = await issueMatching(context);
 
   if (!result) {
@@ -47,52 +128,57 @@ export async function issueMatchingWithComment(context: Context<"issues.opened" 
   }
 
   const { matchResultArray, sortedContributors } = result;
-
-  // Fetch if any previous comment exists
-  const listIssues = (await octokit.paginate(octokit.rest.issues.listComments, {
-    owner: payload.repository.owner.login,
-    repo: payload.repository.name,
-    issue_number: issue.number,
-  })) as IssueCommentSummary[];
-
-  //Check if the comment already exists
-  const existingComment = listIssues.find((comment) => comment.body && comment.body.includes(">[!NOTE]" + "\n" + commentStart));
+  const existingComments = await listRecommendationComments(context);
 
   if (matchResultArray.size === 0) {
-    if (existingComment) {
-      // If the comment already exists, delete it
-      await octokit.rest.issues.deleteComment({
-        owner: payload.repository.owner.login,
-        repo: payload.repository.name,
-        comment_id: existingComment.id,
-      });
+    for (const existingComment of existingComments) {
+      await deleteCommentIfPresent(context, existingComment.id);
     }
     logger.debug("No suitable contributors found");
     return;
   }
 
-  // Use alwaysRecommend if specified
   const numToShow = context.config.alwaysRecommend || 3;
   const limitedContributors = new Map(sortedContributors.slice(0, numToShow).map(({ login, matches }) => [login, matches]));
-
   const comment = commentBuilder(limitedContributors);
 
   logger.debug("Comment to be added", { comment });
 
-  if (existingComment) {
-    await context.octokit.rest.issues.updateComment({
-      owner: payload.repository.owner.login,
-      repo: payload.repository.name,
-      comment_id: existingComment.id,
-      body: comment,
-    });
-  } else {
-    await context.octokit.rest.issues.createComment({
-      owner: payload.repository.owner.login,
-      repo: payload.repository.name,
-      issue_number: payload.issue.number,
-      body: comment,
-    });
+  if (existingComments.length > 0) {
+    const [primaryComment, ...duplicateComments] = existingComments;
+    if (primaryComment.body !== comment) {
+      await updateCommentIfPresent(context, primaryComment.id, comment);
+    }
+    for (const duplicateComment of duplicateComments) {
+      await deleteCommentIfPresent(context, duplicateComment.id);
+    }
+    return;
+  }
+
+  const createdResponse = (await context.octokit.rest.issues.createComment({
+    owner: payload.repository.owner.login,
+    repo: payload.repository.name,
+    issue_number: payload.issue.number,
+    body: comment,
+  })) as { data?: { id?: number } } | undefined;
+  const createdCommentId = createdResponse?.data?.id;
+  if (typeof createdCommentId === "number") {
+    await reconcileCreatedComment(context, createdCommentId, comment);
+  }
+}
+
+export async function issueMatchingWithComment(context: Context<"issues.opened" | "issues.edited" | "issues.labeled">) {
+  const { payload } = context;
+  const issueKey = `${payload.repository.owner.login.toLowerCase()}/${payload.repository.name.toLowerCase()}#${payload.issue.number}`;
+  const previousRun = inFlightIssueMatching.get(issueKey) ?? Promise.resolve();
+  const currentRun = previousRun.catch(() => undefined).then(() => runIssueMatchingWithComment(context));
+  inFlightIssueMatching.set(issueKey, currentRun);
+  try {
+    await currentRun;
+  } finally {
+    if (inFlightIssueMatching.get(issueKey) === currentRun) {
+      inFlightIssueMatching.delete(issueKey);
+    }
   }
 }
 
@@ -107,8 +193,26 @@ export async function issueMatching(context: Context<IssueMatchingEvents>) {
   return issueMatchingInternal(context, {});
 }
 
+function deduplicateRequestedUsers(users: string[]): string[] {
+  const seenLower = new Set<string>();
+  const uniqueUsers: string[] = [];
+  for (const rawUser of users) {
+    const trimmed = rawUser.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const lower = trimmed.toLowerCase();
+    if (seenLower.has(lower)) {
+      continue;
+    }
+    seenLower.add(lower);
+    uniqueUsers.push(trimmed);
+  }
+  return uniqueUsers;
+}
+
 export async function issueMatchingForUsers(context: Context<IssueMatchingEvents>, users: string[]) {
-  const uniqueUsers = Array.from(new Set(users.map((u) => u.trim()).filter(Boolean)));
+  const uniqueUsers = deduplicateRequestedUsers(users);
   return issueMatchingInternal(context, {
     allowedLogins: new Set(uniqueUsers),
     ensureLogins: uniqueUsers,
@@ -125,6 +229,86 @@ type IssueMatchingInternalOptions = {
   topK?: number;
   includeNonCompleted?: boolean;
 };
+
+function deduplicateFetchedIssues(issueList: PromiseSettledResult<IssueGraphqlResponse | null>[], currentIssueUrl?: string | null): IssueGraphqlResponse[] {
+  const seenIssueLinks = new Set<string>();
+  if (currentIssueUrl) {
+    seenIssueLinks.add(normalizeIssueLink(currentIssueUrl));
+  }
+  const uniqueIssues: IssueGraphqlResponse[] = [];
+  for (const issuePromise of issueList) {
+    if (!issuePromise || issuePromise.status === "rejected" || !issuePromise.value) {
+      continue;
+    }
+    const issueLink = normalizeIssueLink(issuePromise.value.node.url);
+    if (seenIssueLinks.has(issueLink)) {
+      continue;
+    }
+    seenIssueLinks.add(issueLink);
+    uniqueIssues.push(issuePromise.value);
+  }
+  return uniqueIssues;
+}
+
+function populateContributorMatches(issues: IssueGraphqlResponse[], options: IssueMatchingInternalOptions, matchResultArray: Map<string, Array<string>>): void {
+  const allowedLoginsLower = options.allowedLogins ? new Set(Array.from(options.allowedLogins, (login) => login.toLowerCase())) : null;
+  const canonicalLoginByLower = new Map<string, string>();
+  if (options.ensureLogins) {
+    for (const login of options.ensureLogins) {
+      canonicalLoginByLower.set(login.toLowerCase(), login);
+    }
+  }
+  const seenIssuesByContributor = new Map<string, Set<string>>();
+
+  for (const issue of issues) {
+    const hasAssignees = issue.node.assignees.nodes.length > 0;
+    const isCompletedWithAssignees = issue.node.closed && issue.node.stateReason === "COMPLETED" && hasAssignees;
+    const isEligible = options.includeNonCompleted ? hasAssignees : isCompletedWithAssignees;
+    if (!isEligible) {
+      continue;
+    }
+
+    const issueLink = normalizeIssueLink(issue.node.url);
+    const issueNumber = issueLink.split("/").pop();
+    const similarityPercentage = Math.round(issue.similarity * 100);
+    const matchLine = `> \`${similarityPercentage}% Match\` [${issue.node.repository.owner.login}/${issue.node.repository.name}#${issueNumber}](${issueLink})`;
+
+    for (const assignee of issue.node.assignees.nodes) {
+      const lowerLogin = assignee.login.toLowerCase();
+      if (allowedLoginsLower && !allowedLoginsLower.has(lowerLogin)) {
+        continue;
+      }
+      const canonicalLogin = canonicalLoginByLower.get(lowerLogin) ?? assignee.login;
+      canonicalLoginByLower.set(lowerLogin, canonicalLogin);
+
+      let seenLinks = seenIssuesByContributor.get(lowerLogin);
+      if (!seenLinks) {
+        seenLinks = new Set<string>();
+        seenIssuesByContributor.set(lowerLogin, seenLinks);
+      }
+      if (seenLinks.has(issueLink)) {
+        continue;
+      }
+      seenLinks.add(issueLink);
+
+      const existingMatches = matchResultArray.get(canonicalLogin);
+      if (existingMatches) {
+        existingMatches.push(matchLine);
+      } else {
+        matchResultArray.set(canonicalLogin, [matchLine]);
+      }
+    }
+  }
+
+  if (options.ensureLogins) {
+    for (const login of options.ensureLogins) {
+      const canonicalLogin = canonicalLoginByLower.get(login.toLowerCase()) ?? login;
+      if (!matchResultArray.has(canonicalLogin)) {
+        matchResultArray.set(canonicalLogin, []);
+      }
+    }
+  }
+}
 
 async function issueMatchingInternal(context: Context<IssueMatchingEvents>, options: IssueMatchingInternalOptions) {
   const {
@@ -143,7 +327,7 @@ async function issueMatchingInternal(context: Context<IssueMatchingEvents>, opti
     });
     return null;
   }
-  const issueContent = issue.body + issue.title;
+  const issueContent = `${issue.body ?? ""}${issue.title}`;
   const matchResultArray: Map<string, Array<string>> = new Map();
 
   // If alwaysRecommend is enabled, use a lower threshold to ensure we get enough recommendations
@@ -158,8 +342,8 @@ async function issueMatchingInternal(context: Context<IssueMatchingEvents>, opti
   });
 
   if (similarIssues && similarIssues.length > 0) {
-    similarIssues.sort((a: IssueSimilaritySearchResult, b: IssueSimilaritySearchResult) => b.similarity - a.similarity); // Sort by similarity
-    const fetchPromises = similarIssues.map(async (issue: IssueSimilaritySearchResult) => {
+    const uniqueSimilarIssues = deduplicateSimilarIssues(similarIssues);
+    const fetchPromises = uniqueSimilarIssues.map(async (issue: IssueSimilaritySearchResult) => {
       try {
         const issueObject: IssueNodeResponse = await context.octokit.graphql(
           /* GraphQL */
@@ -204,45 +388,8 @@ async function issueMatchingInternal(context: Context<IssueMatchingEvents>, opti
     const issueList = await Promise.allSettled(fetchPromises);
 
     logger.debug("Fetched similar issues", { issueList });
-    issueList.forEach((issuePromise: PromiseSettledResult<IssueGraphqlResponse | null>) => {
-      if (!issuePromise || issuePromise.status === "rejected" || !issuePromise.value) {
-        return;
-      }
-      const issue = issuePromise.value as IssueGraphqlResponse;
-      const hasAssignees = issue.node.assignees.nodes.length > 0;
-      const isCompletedWithAssignees = issue.node.closed && issue.node.stateReason === "COMPLETED" && hasAssignees;
-      const isEligible = options.includeNonCompleted ? hasAssignees : isCompletedWithAssignees;
-
-      if (isEligible) {
-        const assignees = issue.node.assignees.nodes;
-        assignees.forEach((assignee: { login: string; url: string }) => {
-          if (options.allowedLogins && !options.allowedLogins.has(assignee.login)) {
-            return;
-          }
-          const similarityPercentage = Math.round(issue.similarity * 100);
-          const issueLink = issue.node.url.replace(/https?:\/\/github.com/, "https://www.github.com");
-          if (matchResultArray.has(assignee.login)) {
-            matchResultArray
-              .get(assignee.login)
-              ?.push(
-                `> \`${similarityPercentage}% Match\` [${issue.node.repository.owner.login}/${issue.node.repository.name}#${issue.node.url.split("/").pop()}](${issueLink})`
-              );
-          } else {
-            matchResultArray.set(assignee.login, [
-              `> \`${similarityPercentage}% Match\` [${issue.node.repository.owner.login}/${issue.node.repository.name}#${issue.node.url.split("/").pop()}](${issueLink})`,
-            ]);
-          }
-        });
-      }
-    });
-
-    if (options.ensureLogins) {
-      for (const login of options.ensureLogins) {
-        if (!matchResultArray.has(login)) {
-          matchResultArray.set(login, []);
-        }
-      }
-    }
+    const uniqueFetchedIssues = deduplicateFetchedIssues(issueList, issue.html_url);
+    populateContributorMatches(uniqueFetchedIssues, options, matchResultArray);
 
     logger.debug("Matched issues", { matchResultArray, length: matchResultArray.size });
 
@@ -256,7 +403,7 @@ async function issueMatchingInternal(context: Context<IssueMatchingEvents>, opti
       .sort((a, b) => b.maxSimilarity - a.maxSimilarity);
 
     logger.debug("Sorted contributors", { sortedContributors });
-    return { matchResultArray, similarIssues, sortedContributors };
+    return { matchResultArray, similarIssues: uniqueSimilarIssues, sortedContributors };
   }
 
   if (options.ensureLogins && options.ensureLogins.length > 0) {
